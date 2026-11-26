@@ -76,7 +76,6 @@ jobs:
           BUILD_NAME: ${{ inputs.build_name || 'omarchy-spacewar' }}
         run: |
           docker run --rm --privileged \
-            -v /proc/sys/fs/binfmt_misc:/proc/sys/fs/binfmt_misc \
             -v /usr/bin/qemu-aarch64-static:/usr/bin/qemu-aarch64-static:ro \
             -v "${GITHUB_WORKSPACE}:/workspace" \
             -v "/var/tmp/spacewar-cache:/var/tmp/spacewar-cache" \
@@ -93,6 +92,7 @@ jobs:
                 libelf pahole kmod cpio gettext xz zstd aarch64-linux-gnu-gcc
 
               # 2. Configure qemu-aarch64-static & binfmt_misc inside container as expected by build-rootfs.sh
+              mountpoint -q /proc/sys/fs/binfmt_misc || mount -t binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc
               mkdir -p /usr/lib/binfmt.d
               cat > /usr/lib/binfmt.d/qemu-aarch64-static.conf <<EOF
           :qemu-aarch64:M::\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\xb7\x00:\xff\xff\xff\xff\xff\xff\xff\x00\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff:/usr/bin/qemu-aarch64-static:CF
