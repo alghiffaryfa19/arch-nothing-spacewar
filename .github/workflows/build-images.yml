@@ -1,0 +1,276 @@
+name: Build Rootfs & Boot Image
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_name:
+        description: 'Build name (alphanumeric, dots, underscores, hyphens)'
+        required: true
+        default: 'omarchy-spacewar'
+      ssh_pubkey:
+        description: 'Ed25519 SSH public key (optional; uses SSH_PUBKEY secret or generates a temporary keypair if empty)'
+        required: false
+        default: ''
+      create_release:
+        description: 'Upload images to a GitHub Release when finished'
+        type: boolean
+        default: false
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-images:
+    name: Build Packages, Rootfs & Boot Image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+
+    steps:
+      - name: Maximize runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo docker image prune --all --force || true
+          df -h
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU static binfmt for aarch64
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-user-static binfmt-support zstd
+          docker run --rm --privileged multiarch/qemu-user-static --reset -p yes
+
+      - name: Prepare SSH Ed25519 key
+        env:
+          INPUT_KEY: ${{ inputs.ssh_pubkey }}
+          SECRET_KEY: ${{ secrets.SPACEWAR_SSH_PUBKEY }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/ssh"
+          if [[ -n "$INPUT_KEY" ]]; then
+            printf '%s\n' "$INPUT_KEY" > "$RUNNER_TEMP/ssh/id_ed25519_spacewar.pub"
+          elif [[ -n "$SECRET_KEY" ]]; then
+            printf '%s\n' "$SECRET_KEY" > "$RUNNER_TEMP/ssh/id_ed25519_spacewar.pub"
+          else
+            echo "No SSH public key provided via input or secret; generating a build-scoped Ed25519 keypair..."
+            ssh-keygen -t ed25519 -N "" -C "spacewar-ci-build" -f "$RUNNER_TEMP/ssh/id_ed25519_spacewar"
+          fi
+          chmod 644 "$RUNNER_TEMP/ssh/id_ed25519_spacewar.pub"
+          cp "$RUNNER_TEMP/ssh/id_ed25519_spacewar.pub" "${GITHUB_WORKSPACE}/.ci-ssh-key.pub"
+
+      - name: Cache built packages & ALARM tarball
+        uses: actions/cache@v4
+        with:
+          path: |
+            pkgs/**/*.pkg.tar.*
+            /var/tmp/spacewar-cache
+          key: spacewar-pkgs-${{ hashFiles('pkgs/**/PKGBUILD', 'pkgs/linux-sc7280/patches/**', 'pkgs/linux-sc7280/config-*') }}
+          restore-keys: |
+            spacewar-pkgs-
+
+      - name: Build packages, rootfs, and verify image in Arch Linux container
+        env:
+          BUILD_NAME: ${{ inputs.build_name || 'omarchy-spacewar' }}
+        run: |
+          docker run --rm --privileged \
+            -v /proc/sys/fs/binfmt_misc:/proc/sys/fs/binfmt_misc \
+            -v /usr/bin/qemu-aarch64-static:/usr/bin/qemu-aarch64-static:ro \
+            -v "${GITHUB_WORKSPACE}:/workspace" \
+            -v "/var/tmp/spacewar-cache:/var/tmp/spacewar-cache" \
+            -w /workspace \
+            -e BUILD_NAME="${BUILD_NAME}" \
+            archlinux:base-devel \
+            /bin/bash -euxc '
+              # 1. Configure system & install host build dependencies
+              ln -sf /usr/share/zoneinfo/UTC /etc/localtime
+              pacman -Syu --noconfirm --needed \
+                git base-devel libarchive curl gnupg arch-install-scripts \
+                e2fsprogs util-linux android-tools mkinitcpio \
+                dtc python nodejs meson ninja cmake bc bison flex openssl \
+                libelf pahole kmod cpio gettext xz zstd aarch64-linux-gnu-gcc
+
+              # 2. Configure qemu-aarch64-static & binfmt_misc inside container as expected by build-rootfs.sh
+              mkdir -p /usr/lib/binfmt.d
+              cat > /usr/lib/binfmt.d/qemu-aarch64-static.conf <<EOF
+          :qemu-aarch64:M::\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\xb7\x00:\xff\xff\xff\xff\xff\xff\xff\x00\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff:/usr/bin/qemu-aarch64-static:CF
+          EOF
+              echo -1 > /proc/sys/fs/binfmt_misc/qemu-aarch64 2>/dev/null || true
+              /usr/lib/systemd/systemd-binfmt /usr/lib/binfmt.d/qemu-aarch64-static.conf
+
+              # 3. Create unprivileged builder user for makepkg
+              useradd -m -G wheel -s /bin/bash builder || true
+              echo "builder ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/builder
+              chown -R builder:builder /workspace
+
+              # 4. Create makepkg cross-compile configuration for aarch64 output packages
+              mkdir -p /workspace/.work
+              cp /etc/makepkg.conf /workspace/.work/makepkg-cross.conf
+              cat >> /workspace/.work/makepkg-cross.conf <<EOF
+          CARCH="aarch64"
+          CHOST="aarch64-linux-gnu"
+          CFLAGS="-march=armv8-a -O2 -pipe -fno-plt -fexceptions -Wp,-D_FORTIFY_SOURCE=3 -Wformat -Werror=format-security"
+          CXXFLAGS="\$CFLAGS -Wp,-D_GLIBCXX_ASSERTIONS"
+          MAKEFLAGS="-j$(nproc)"
+          PKGEXT=".pkg.tar.zst"
+          EOF
+              chown -R builder:builder /workspace/.work
+
+              # 5. Build arch=any and cross-compiled kernel packages (Step 1 of README)
+              for pkg in firmware-nothing-spacewar nothing-spacewar-boot nothing-spacewar-ucm nothing-spacewar-mobile-shell; do
+                if compgen -G "/workspace/pkgs/${pkg}/*.pkg.tar.*" > /dev/null; then
+                  echo "Package ${pkg} already cached, skipping..."
+                else
+                  su - builder -c "cd /workspace/pkgs/${pkg} && makepkg --noconfirm --nodeps --force"
+                fi
+              done
+
+              # omarchy-osk-spacewar requires omarchy-osk-ba346b0.tar.gz source archive
+              if ! compgen -G "/workspace/pkgs/omarchy-osk-spacewar/*.pkg.tar.*" > /dev/null; then
+                su - builder -c "
+                  cd /workspace/pkgs/omarchy-osk-spacewar
+                  if [[ ! -f omarchy-osk-ba346b0.tar.gz ]]; then
+                    git clone https://github.com/yeutterg/omarchy-on-screen-keyboard.git omarchy-osk
+                    cd omarchy-osk && git checkout ba346b0 || true
+                    cd ..
+                    tar --exclude=.git -czf omarchy-osk-ba346b0.tar.gz omarchy-osk
+                    rm -rf omarchy-osk
+                  fi
+                  makepkg --noconfirm --nodeps --nocheck --skipchecksums --force
+                "
+              fi
+
+              # Build kernel package (linux-sc7280) with aarch64 cross-compiler
+              if ! compgen -G "/workspace/pkgs/linux-sc7280/linux-sc7280-[0-9]*-aarch64.pkg.tar.*" > /dev/null; then
+                su - builder -c "
+                  cd /workspace/pkgs/linux-sc7280
+                  CROSS_COMPILE=aarch64-linux-gnu- makepkg --config /workspace/.work/makepkg-cross.conf --noconfirm --nodeps --force
+                "
+              fi
+
+              # 6. Build aarch64 modem packages inside an ALARM aarch64 bootstrap chroot if not already prebuilt
+              missing_modem=0
+              for m in bootmac qrtr rmtfs tqftpserv hexagonrpcd 81voltd dummystreamhack q6voiced msm-modem; do
+                if ! compgen -G "/workspace/pkgs/modem/${m}/*.pkg.tar.*" > /dev/null; then
+                  missing_modem=1
+                fi
+              done
+
+              mkdir -p /var/tmp/spacewar-cache
+              ALARM_TAR="/var/tmp/spacewar-cache/ArchLinuxARM-aarch64-latest.tar.gz"
+              if [[ ! -f "$ALARM_TAR" ]]; then
+                curl -fL --retry 3 -o "$ALARM_TAR" https://de3.mirror.archlinuxarm.org/os/ArchLinuxARM-aarch64-latest.tar.gz
+                curl -fL --retry 3 -o "$ALARM_TAR.md5" https://de3.mirror.archlinuxarm.org/os/ArchLinuxARM-aarch64-latest.tar.gz.md5
+                curl -fL --retry 3 -o "$ALARM_TAR.sig" https://de3.mirror.archlinuxarm.org/os/ArchLinuxARM-aarch64-latest.tar.gz.sig
+              fi
+
+              if (( missing_modem )); then
+                echo "Building aarch64 modem packages in ALARM chroot..."
+                MODEM_CHROOT="/var/tmp/alarm-modem-chroot"
+                rm -rf "$MODEM_CHROOT"
+                mkdir -p "$MODEM_CHROOT"
+                bsdtar --acls --xattrs --numeric-owner -xpf "$ALARM_TAR" -C "$MODEM_CHROOT"
+                mount --bind "$MODEM_CHROOT" "$MODEM_CHROOT"
+                mkdir -p "$MODEM_CHROOT/workspace"
+                mount --bind /workspace "$MODEM_CHROOT/workspace"
+
+                arch-chroot "$MODEM_CHROOT" /bin/bash -euxc "
+                  pacman() { command pacman --disable-sandbox \"\$@\"; }
+                  pacman-key --init
+                  pacman-key --populate archlinuxarm
+                  pacman -Syu --noconfirm --needed base-devel git meson ninja cmake alsa-lib dbus libqmi modemmanager xz zstd
+                  useradd -m -G wheel builder || true
+                  echo \"builder ALL=(ALL) NOPASSWD: ALL\" > /etc/sudoers.d/builder
+                  chown -R builder:builder /workspace/pkgs/modem
+
+                  # Build qrtr first, then rmtfs (depends on qrtr), then remaining modem packages
+                  for m in bootmac qrtr rmtfs tqftpserv hexagonrpcd 81voltd dummystreamhack q6voiced msm-modem; do
+                    if ! compgen -G \"/workspace/pkgs/modem/\${m}/*.pkg.tar.*\" > /dev/null; then
+                      su - builder -c \"cd /workspace/pkgs/modem/\${m} && makepkg --noconfirm --nodeps --force\"
+                    fi
+                    pacman -U --noconfirm /workspace/pkgs/modem/\${m}/*.pkg.tar.* || true
+                  done
+                "
+                umount -R "$MODEM_CHROOT" || true
+                rm -rf "$MODEM_CHROOT"
+              fi
+
+              # 7. Run dry-run check first
+              /workspace/tools/build-rootfs.sh "${BUILD_NAME}" --ssh-key /workspace/.ci-ssh-key.pub --dry-run
+
+              # 8. Pre-seed workdir cache if ALARM tarball was already downloaded
+              mkdir -p -m 700 /var/tmp/spacewar-build
+              # Build rootfs and boot.img (Step 2 of README)
+              /workspace/tools/build-rootfs.sh "${BUILD_NAME}" --ssh-key /workspace/.ci-ssh-key.pub
+
+              # 9. Verify the built image (132 checks)
+              /workspace/tools/verify-image.sh "/var/tmp/spacewar-build/${BUILD_NAME}"
+
+              # 10. Export images to workspace output directory
+              mkdir -p /workspace/out
+              cp -v "/var/tmp/spacewar-build/${BUILD_NAME}/boot.img" \
+                    "/var/tmp/spacewar-build/${BUILD_NAME}/spacewar-rootfs.sparse.img" \
+                    "/var/tmp/spacewar-build/${BUILD_NAME}/packages.txt" \
+                    "/var/tmp/spacewar-build/${BUILD_NAME}/root.uuid" \
+                    "/var/tmp/spacewar-build/${BUILD_NAME}/SHA256SUMS" \
+                    /workspace/out/
+              cd /workspace/out
+              grep -E " (boot\.img|spacewar-rootfs\.sparse\.img|packages\.txt|root\.uuid)$" SHA256SUMS > SHA256SUMS.export
+              mv SHA256SUMS.export SHA256SUMS
+              sha256sum -c SHA256SUMS
+            '
+        shell: bash
+
+      - name: Copy generated SSH key to output (if auto-generated)
+        run: |
+          if [[ -f "$RUNNER_TEMP/ssh/id_ed25519_spacewar" ]]; then
+            cp "$RUNNER_TEMP/ssh/id_ed25519_spacewar" "${GITHUB_WORKSPACE}/out/id_ed25519_spacewar"
+            cp "$RUNNER_TEMP/ssh/id_ed25519_spacewar.pub" "${GITHUB_WORKSPACE}/out/id_ed25519_spacewar.pub"
+            echo "WARNING: A temporary SSH keypair was generated for this build and included in the artifact."
+          fi
+
+      - name: Compress sparse rootfs image for artifact upload
+        run: |
+          cd "${GITHUB_WORKSPACE}/out"
+          zstd -T0 -9 --rm spacewar-rootfs.sparse.img -o spacewar-rootfs.sparse.img.zst
+          sha256sum boot.img spacewar-rootfs.sparse.img.zst packages.txt root.uuid > SHA256SUMS.zst
+          cat SHA256SUMS.zst
+
+      - name: Upload Boot & Rootfs Images Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: spacewar-${{ inputs.build_name || 'omarchy-spacewar' }}-images
+          path: |
+            out/boot.img
+            out/spacewar-rootfs.sparse.img.zst
+            out/packages.txt
+            out/root.uuid
+            out/SHA256SUMS
+            out/SHA256SUMS.zst
+            out/id_ed25519_spacewar*
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.create_release == true
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('build-{0}-{1}', inputs.build_name || 'omarchy-spacewar', github.run_number) }}
+          name: "Omarchy Nothing Phone (1) - ${{ inputs.build_name || github.ref_name }}"
+          body: |
+            Automated build of Omarchy Arch Linux ARM rootfs (`spacewar-rootfs.sparse.img.zst`) and `boot.img` for Nothing Phone (1) (`spacewar`).
+            Verified with `tools/verify-image.sh` (132 checks).
+
+            ### Flashing
+            1. Decompress rootfs: `unzstd spacewar-rootfs.sparse.img.zst`
+            2. Verify checksums: `sha256sum -c SHA256SUMS`
+            3. Follow [docs/flashing.ru.md](docs/flashing.ru.md) to flash `boot_a`, `boot_b`, and `userdata`.
+          files: |
+            out/boot.img
+            out/spacewar-rootfs.sparse.img.zst
+            out/packages.txt
+            out/root.uuid
+            out/SHA256SUMS
+            out/SHA256SUMS.zst
