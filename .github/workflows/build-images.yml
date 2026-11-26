@@ -61,8 +61,13 @@ jobs:
           chmod 644 "$RUNNER_TEMP/ssh/id_ed25519_spacewar.pub"
           cp "$RUNNER_TEMP/ssh/id_ed25519_spacewar.pub" "${GITHUB_WORKSPACE}/.ci-ssh-key.pub"
 
-      - name: Cache built packages & ALARM tarball
-        uses: actions/cache@v4
+      - name: Prepare cache directory
+        run: |
+          sudo mkdir -p /var/tmp/spacewar-cache
+          sudo chmod 777 /var/tmp/spacewar-cache
+
+      - name: Cache built packages & ALARM tarball (on startup)
+        uses: actions/cache/restore@v4
         with:
           path: |
             pkgs/**/*.pkg.tar.*
@@ -83,6 +88,9 @@ jobs:
             -e BUILD_NAME="${BUILD_NAME}" \
             archlinux:base-devel \
             /bin/bash -euxc '
+              # Ensure cache & built packages remain readable by host runner (UID 1001) for actions/cache/save even on failure
+              trap "chmod -R a+rX /workspace/pkgs /var/tmp/spacewar-cache /workspace/out 2>/dev/null || true" EXIT
+
               # 1. Configure system & install host build dependencies
               ln -sf /usr/share/zoneinfo/UTC /etc/localtime
               pacman -Syu --noconfirm --needed \
@@ -100,7 +108,7 @@ jobs:
               echo -1 > /proc/sys/fs/binfmt_misc/qemu-aarch64 2>/dev/null || true
               /usr/lib/systemd/systemd-binfmt /usr/lib/binfmt.d/qemu-aarch64-static.conf
 
-              # 3. Create unprivileged builder user for makepkg and 'user' account (referenced by build-rootfs.sh default getent)
+              # 3. Create unprivileged builder user for makepkg and "user" account (referenced by build-rootfs.sh default getent)
               useradd -m -G wheel -s /bin/bash builder || true
               useradd -m -s /bin/bash user || true
               echo "builder ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/builder
@@ -124,7 +132,7 @@ jobs:
                 if compgen -G "/workspace/pkgs/${pkg}/*.pkg.tar.*" > /dev/null; then
                   echo "Package ${pkg} already cached, skipping..."
                 else
-                  su - builder -c "cd /workspace/pkgs/${pkg} && makepkg --noconfirm --nodeps --force"
+                  su - builder -c "cd /workspace/pkgs/${pkg} && makepkg --noconfirm --nodeps --force && rm -rf src pkg"
                 fi
               done
 
@@ -140,6 +148,7 @@ jobs:
                     rm -rf omarchy-osk
                   fi
                   makepkg --noconfirm --nodeps --nocheck --skipchecksums --force
+                  rm -rf src pkg omarchy-osk-ba346b0.tar.gz
                 "
               fi
 
@@ -150,6 +159,7 @@ jobs:
                 su - builder -c "
                   cd /workspace/pkgs/linux-sc7280
                   CROSS_COMPILE=aarch64-linux-gnu- makepkg --config /workspace/.work/makepkg-cross.conf --noconfirm --nodeps --skipchecksums --force
+                  rm -rf src pkg linux-*.tar.gz
                 "
               fi
 
@@ -191,7 +201,7 @@ jobs:
                   # Build qrtr first, then rmtfs (depends on qrtr), then remaining modem packages
                   for m in bootmac qrtr rmtfs tqftpserv hexagonrpcd 81voltd dummystreamhack q6voiced msm-modem; do
                     if ! compgen -G \"/workspace/pkgs/modem/\${m}/*.pkg.tar.*\" > /dev/null; then
-                      su - builder -c \"cd /workspace/pkgs/modem/\${m} && makepkg --noconfirm --nodeps --force\"
+                      su - builder -c \"cd /workspace/pkgs/modem/\${m} && makepkg --noconfirm --nodeps --force && rm -rf src pkg *.tar.gz bootmac\"
                     fi
                     pacman -U --noconfirm /workspace/pkgs/modem/\${m}/*.pkg.tar.* || true
                   done
@@ -205,7 +215,7 @@ jobs:
 
               # 8. Pre-seed workdir cache if ALARM tarball was already downloaded
               mkdir -p -m 700 /var/tmp/spacewar-build "/var/tmp/spacewar-build/${BUILD_NAME}"
-              printf 'spacewar-rootfs-v1\n' > "/var/tmp/spacewar-build/${BUILD_NAME}/.spacewar-builder"
+              echo "spacewar-rootfs-v1" > "/var/tmp/spacewar-build/${BUILD_NAME}/.spacewar-builder"
               mkdir -p "/var/tmp/spacewar-build/${BUILD_NAME}/cache"
               cp -a /var/tmp/spacewar-cache/ArchLinuxARM-aarch64-latest.tar.gz* "/var/tmp/spacewar-build/${BUILD_NAME}/cache/" 2>/dev/null || true
 
@@ -215,20 +225,30 @@ jobs:
               # 9. Verify the built image (132 checks)
               /workspace/tools/verify-image.sh "/var/tmp/spacewar-build/${BUILD_NAME}"
 
-              # 10. Export images to workspace output directory
+              # 10. Export images to workspace output directory and free /var/tmp/spacewar-build disk space
               mkdir -p /workspace/out
-              cp -v "/var/tmp/spacewar-build/${BUILD_NAME}/boot.img" \
+              mv -v "/var/tmp/spacewar-build/${BUILD_NAME}/boot.img" \
                     "/var/tmp/spacewar-build/${BUILD_NAME}/spacewar-rootfs.sparse.img" \
                     "/var/tmp/spacewar-build/${BUILD_NAME}/packages.txt" \
                     "/var/tmp/spacewar-build/${BUILD_NAME}/root.uuid" \
                     "/var/tmp/spacewar-build/${BUILD_NAME}/SHA256SUMS" \
                     /workspace/out/
+              rm -rf "/var/tmp/spacewar-build/${BUILD_NAME}"
               cd /workspace/out
               grep -E " (boot\.img|spacewar-rootfs\.sparse\.img|packages\.txt|root\.uuid)$" SHA256SUMS > SHA256SUMS.export
               mv SHA256SUMS.export SHA256SUMS
               sha256sum -c SHA256SUMS
             '
         shell: bash
+
+      - name: Save built packages & ALARM tarball to cache (always)
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            pkgs/**/*.pkg.tar.*
+            /var/tmp/spacewar-cache
+          key: spacewar-pkgs-${{ hashFiles('pkgs/**/PKGBUILD', 'pkgs/linux-sc7280/patches/**', 'pkgs/linux-sc7280/config-*') }}
 
       - name: Copy generated SSH key to output (if auto-generated)
         run: |
