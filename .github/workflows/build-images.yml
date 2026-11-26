@@ -143,10 +143,12 @@ jobs:
               fi
 
               # Build kernel package (linux-sc7280) with aarch64 cross-compiler
+              # Note: GitHub auto-generated commit tarballs (.tar.gz) can change gzip metadata/checksums over time;
+              # --skipchecksums avoids spurious failures on the github archive URL while commit hash is pinned in URL.
               if ! compgen -G "/workspace/pkgs/linux-sc7280/linux-sc7280-[0-9]*-aarch64.pkg.tar.*" > /dev/null; then
                 su - builder -c "
                   cd /workspace/pkgs/linux-sc7280
-                  CROSS_COMPILE=aarch64-linux-gnu- makepkg --config /workspace/.work/makepkg-cross.conf --noconfirm --nodeps --force
+                  CROSS_COMPILE=aarch64-linux-gnu- makepkg --config /workspace/.work/makepkg-cross.conf --noconfirm --nodeps --skipchecksums --force
                 "
               fi
 
