@@ -88,8 +88,8 @@ jobs:
             -e BUILD_NAME="${BUILD_NAME}" \
             archlinux:base-devel \
             /bin/bash -euxc '
-              # Ensure cache & built packages remain readable by host runner (UID 1001) for actions/cache/save even on failure
-              trap "chmod -R a+rX /workspace/pkgs /var/tmp/spacewar-cache /workspace/out 2>/dev/null || true" EXIT
+              # Ensure cache & built packages remain readable/writable by host runner (UID 1001) even on exit
+              trap "chmod -R a+rwX /workspace/pkgs /var/tmp/spacewar-cache /workspace/out 2>/dev/null || true" EXIT
 
               # 1. Configure system & install host build dependencies
               ln -sf /usr/share/zoneinfo/UTC /etc/localtime
@@ -252,6 +252,8 @@ jobs:
 
       - name: Copy generated SSH key to output (if auto-generated)
         run: |
+          sudo chown -R "$(id -u):$(id -g)" "${GITHUB_WORKSPACE}/out"
+          sudo chmod -R u+rwX,go+rX "${GITHUB_WORKSPACE}/out"
           if [[ -f "$RUNNER_TEMP/ssh/id_ed25519_spacewar" ]]; then
             cp "$RUNNER_TEMP/ssh/id_ed25519_spacewar" "${GITHUB_WORKSPACE}/out/id_ed25519_spacewar"
             cp "$RUNNER_TEMP/ssh/id_ed25519_spacewar.pub" "${GITHUB_WORKSPACE}/out/id_ed25519_spacewar.pub"
