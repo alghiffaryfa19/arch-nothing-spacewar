@@ -6,7 +6,7 @@ usage() {
   cat <<'USAGE'
 Usage: sudo tools/build-rootfs.sh <build-name> [--uuid UUID] [--pkg-dir DIR ...] [--ssh-key FILE] [--nm-connection FILE ...]
        tools/build-rootfs.sh <build-name> --dry-run [same options]
-Default package directories: device/kernel/firmware, modem/*, omarchy-osk-spacewar, nothing-spacewar-mobile-shell under pkgs/.
+Default package directories: device/kernel/firmware, modem/* under pkgs/.
 --pkg-dir replaces the defaults; repeat for multiple directories. Highest pkgver-pkgrel per required pkgname wins.
 Dry-run prints the plan and missing packages without downloads, writes, binfmt registration or chroot.
 Build names contain only letters, digits, dots, underscores and hyphens (no . or ..).
@@ -44,15 +44,15 @@ canonical=$(realpath -m -- "$work")
 [[ $canonical =~ ^[A-Za-z0-9/._-]+$ && $canonical == "$work" ]] || fail 'unsafe canonical workdir'
 rootfs=$work/rootfs
 if ((${#pkg_dirs[@]} == 0)); then
-  for name in linux-sc7280 firmware-nothing-spacewar nothing-spacewar-boot nothing-spacewar-ucm modem/bootmac modem/qrtr modem/rmtfs modem/tqftpserv modem/hexagonrpcd modem/81voltd modem/dummystreamhack modem/q6voiced modem/msm-modem omarchy-osk-spacewar nothing-spacewar-mobile-shell; do
+  for name in linux-sc7280 firmware-nothing-spacewar nothing-spacewar-boot nothing-spacewar-ucm modem/bootmac modem/qrtr modem/rmtfs modem/tqftpserv modem/hexagonrpcd modem/81voltd modem/dummystreamhack modem/q6voiced modem/msm-modem; do
     pkg_dirs+=("$repo/pkgs/$name")
   done
 fi
 for tool in bsdtar realpath vercmp awk sed sort sha256sum; do
   command -v "$tool" >/dev/null || fail "missing host tool: $tool"
 done
-required=(linux-sc7280 firmware-nothing-spacewar nothing-spacewar-boot nothing-spacewar-ucm bootmac qrtr rmtfs tqftpserv hexagonrpcd 81voltd dummystreamhack q6voiced msm-modem omarchy-osk-spacewar nothing-spacewar-mobile-shell)
-repo_packages=(modemmanager libqmi python-pywayland blueman nm-connection-editor)
+required=(linux-sc7280 firmware-nothing-spacewar nothing-spacewar-boot nothing-spacewar-ucm bootmac qrtr rmtfs tqftpserv hexagonrpcd 81voltd dummystreamhack q6voiced msm-modem)
+repo_packages=(denial/denial droidloom/droidloom-runtime droidloom/droidloom-image modemmanager libqmi python-pywayland blueman nm-connection-editor)
 declare -A selected=() versions=()
 shopt -s nullglob
 for dir in "${pkg_dirs[@]}"; do
@@ -79,7 +79,7 @@ defaults_text=$(sed -e 's/[[:space:]]*#.*$//' -e '/^[[:space:]]*$/d' \
   "$assets/upstream/install_omarchy-aarch64-qualcomm.packages")
 mapfile -t defaults <<< "$defaults_text"
 filtered_text=$(filter_aarch64_packages linux-sc7280 "${defaults[@]}")
-desktop_text=$(awk '!/^(qcom-firmware-extract|systemd-ukify|limine|limine-mkinitcpio-hook|limine-snapper-sync|efibootmgr|snapper)$/ && !seen[$0]++' <<< "$filtered_text")
+desktop_text=$(awk '!/^(qcom-firmware-extract|systemd-ukify|limine|limine-mkinitcpio-hook|limine-snapper-sync|efibootmgr|snapper|hyprland|hyprland-guiutils|hyprland-preview-share-picker|hyprpicker|hyprsunset|xdg-desktop-portal-hyprland|omarchy-hyprland-titlebars|quickshell|owe|owe-lockfeed|aether|hype|omacalc|omacut|omawrite|omasnap)$/ && !seen[$0]++' <<< "$filtered_text")
 [[ -n $desktop_text ]] || fail 'empty desktop package list'
 mapfile -t desktop_packages <<< "$desktop_text"
 if [[ -f $work/root.uuid ]]; then
@@ -212,12 +212,13 @@ done
 for path in etc/kernel/cmdline etc/fstab etc/pacman.conf etc/pacman.d/mirrorlist \
   etc/mkinitcpio.conf.d/zz-spacewar-root.conf usr/local/libexec/spacewar-usb-gadget \
   etc/systemd/system/spacewar-usb-gadget.service etc/systemd/network/20-spacewar-usb.network \
-  etc/NetworkManager/conf.d/20-spacewar-usb.conf etc/NetworkManager/conf.d/30-spacewar-wifi-mac.conf var/tmp/spacewar-authorized_keys \
-  var/tmp/spacewar-omarchy.gpg var/tmp/spacewar-desktop.packages; do
+  etc/NetworkManager/conf.d/20-spacewar-usb.conf etc/NetworkManager/conf.d/30-spacewar-wifi-mac.conf \
+  usr/lib/udev/rules.d/90-spacewar-torch.rules var/tmp/spacewar-authorized_keys \
+  var/tmp/spacewar-omarchy.gpg var/tmp/spacewar-denial.gpg var/tmp/spacewar-desktop.packages; do
   [[ ! -L $rootfs/$path ]] || fail "symlink rootfs destination: $path"
 done
 mkdir -p "$rootfs/etc/kernel" "$rootfs/etc/mkinitcpio.conf.d" "$rootfs/etc/pacman.d/hooks" \
-  "$rootfs/var/tmp/spacewar-packages" "$rootfs/usr/local/libexec"
+  "$rootfs/var/tmp/spacewar-packages" "$rootfs/usr/local/libexec" "$rootfs/usr/lib/udev/rules.d"
 printf 'root=UUID=%s rw rootwait\n' "$uuid" > "$rootfs/etc/kernel/cmdline"
 printf 'UUID=%s / ext4 defaults,x-systemd.growfs 0 1\n' "$uuid" > "$rootfs/etc/fstab"
 install -m644 "$assets/upstream/pacman.conf" "$rootfs/etc/pacman.conf"
@@ -228,6 +229,7 @@ install -Dm644 "$assets/spacewar-usb-gadget.service" "$rootfs/etc/systemd/system
 install -Dm644 "$assets/20-spacewar-usb.network" "$rootfs/etc/systemd/network/20-spacewar-usb.network"
 install -Dm644 "$assets/spacewar-usb-nm.conf" "$rootfs/etc/NetworkManager/conf.d/20-spacewar-usb.conf"
 install -Dm644 "$assets/30-spacewar-wifi-mac.conf" "$rootfs/etc/NetworkManager/conf.d/30-spacewar-wifi-mac.conf"
+install -Dm644 "$assets/90-spacewar-torch.rules" "$rootfs/usr/lib/udev/rules.d/90-spacewar-torch.rules"
 # The generic ALARM rootfs enables networkd for all Ethernet; only USB belongs to it here.
 find "$rootfs/etc/systemd/network" -maxdepth 1 -type f ! -name 20-spacewar-usb.network -delete
 for name in "${required[@]}"; do
@@ -242,6 +244,7 @@ for conn in "${nm_connections[@]}"; do
   chmod 600 "$rootfs/etc/NetworkManager/system-connections/${conn##*/}"
 done
 install -m644 "$assets/upstream/omarchy.gpg" "$rootfs/var/tmp/spacewar-omarchy.gpg"
+install -m644 "$assets/upstream/denial-repo-key.asc" "$rootfs/var/tmp/spacewar-denial.gpg"
 printf '%s\n' "${desktop_packages[@]}" "${repo_packages[@]}" > "$rootfs/var/tmp/spacewar-desktop.packages"
 # Do not let package hooks build a ramdisk against the host before every target module is present.
 for hook in 90-mkinitcpio-install.hook 99-spacewar-boot.hook; do
@@ -261,21 +264,20 @@ pacman-key --init
 pacman-key --populate archlinuxarm
 pacman-key --add /var/tmp/spacewar-omarchy.gpg
 pacman-key --lsign-key 40DFB630FF42BCFFB047046CF0134EE680CAC571
+pacman-key --add /var/tmp/spacewar-denial.gpg
+pacman-key --lsign-key AE4108FA5E91E26BE0EE331E0F5B3AD16E023091
 pacman -Syu --noconfirm
 pacman -S --needed --noconfirm omarchy-keyring archlinuxarm-keyring
 pacman-key --populate omarchy archlinuxarm
 if pacman -Q linux-aarch64 >/dev/null 2>&1; then pacman -R --noconfirm linux-aarch64; fi
 # Keep the upstream LuaRocks/Neovim transaction order.
 pacman -S --needed --noconfirm lua51 luarocks
-# Audio and toolkit pieces the official installer takes from omarchy-other.packages; pipewire-jack first
-# so later "jack" dependencies do not pull jack2.
+# Audio and toolkit pieces; pipewire-jack first so later "jack" dependencies do not pull jack2.
 pacman -S --needed --noconfirm pipewire pipewire-alsa pipewire-jack pipewire-pulse gst-plugin-pipewire libpulse \
   qt6-wayland gtk4-layer-shell webp-pixbuf-loader
 pacman -U --noconfirm /var/tmp/spacewar-packages/*.pkg.tar.*
 mapfile -t desktop < /var/tmp/spacewar-desktop.packages
-# omarchy 4.0.4 predates omarchy#14553: with Qt 6.12 its shell palette (Color) is shadowed and the bar is empty.
-pacman -S --needed --noconfirm omarchy-dev omarchy-settings-dev "${desktop[@]}" openssh sudo
-grep -q 'Commons.Color' /usr/share/omarchy/shell/plugins/bar/Bar.qml
+pacman -S --needed --noconfirm "${desktop[@]}" openssh sudo
 getent passwd user >/dev/null || useradd -m -G wheel -s /bin/bash user
 usermod -aG wheel user
 printf 'user:147258\n' | chpasswd
@@ -293,26 +295,13 @@ printf 'en_US.UTF-8 UTF-8\nru_RU.UTF-8 UTF-8\n' > /etc/locale.gen
 locale-gen
 printf 'LANG=en_US.UTF-8\n' > /etc/locale.conf
 printf 'KEYMAP=us\n' > /etc/vconsole.conf
-# Same steps as omarchy install/user/theme.sh in iso-chroot context; OMARCHY_PATH comes from env-bootstrap.
-runuser -u user -- env -i HOME=/home/user USER=user PATH=/usr/bin bash -c \
-  '. /usr/share/omarchy/default/bash/env-bootstrap && mkdir -p ~/.config/omarchy/themes &&
-   OMARCHY_THEME_HEADLESS=1 omarchy-theme-set "Tokyo Night" && omarchy-theme-set-pi --activate &&
-   mkdir -p ~/.config/btop/themes &&
-   ln -snf "$HOME/.local/state/omarchy/current/theme/btop.theme" ~/.config/btop/themes/current.theme'
-[[ -s /home/user/.local/state/omarchy/current/theme.name ]]
-# Idle lock needs a keyboard to unlock; Omarchy's own stay-awake switch (omarchy-toggle-idle) disables it.
-runuser -u user -- install -D -m644 /dev/null /home/user/.local/state/omarchy/indicators/stay-awake
-runuser -u user -- install -D -m644 /dev/null /home/user/.local/state/omarchy/toggles/screensaver-off
-# Seed any missing stock configuration before applying device overrides.
-runuser -u user -- env -i HOME=/home/user USER=user PATH=/usr/bin bash -ec '
-  cp -an /usr/share/omarchy/config/. "$HOME/.config/"
-  spacewar-shell-setup
-  mkdir -p "$HOME/.config/systemd/user"
-  ln -snf /dev/null "$HOME/.config/systemd/user/omarchy-fcitx5.service"
-  printf "%s\n" '\''{"autoShow":"always","extraRow":true}'\'' > "$HOME/.config/omarchy/onscreen-keyboard.json"'
-# No keyboard on the phone: the SDDM password field is unusable, so log straight into the Omarchy session.
+install -d /etc/environment.d
+printf 'XMODIFIERS=@im=fcitx\nGTK_IM_MODULE=fcitx\nQT_IM_MODULE=fcitx\n' > /etc/environment.d/70-spacewar-input-method.conf
+install -d /etc/denial
+printf '\nDENIAL_SHELL_PROFILE=mobile\nexport XMODIFIERS=@im=fcitx GTK_IM_MODULE=fcitx QT_IM_MODULE=fcitx\n' >> /etc/denial/session.conf
+# No keyboard on the phone: the SDDM password field is unusable, so log straight into the Denial session.
 install -d /etc/sddm.conf.d
-printf '[Autologin]\nUser=user\nSession=omarchy.desktop\nRelogin=true\n' > /etc/sddm.conf.d/zz-spacewar-autologin.conf
+printf '[Autologin]\nUser=user\nSession=denial.desktop\nRelogin=true\n' > /etc/sddm.conf.d/zz-spacewar-autologin.conf
 systemctl enable sshd NetworkManager systemd-networkd systemd-resolved spacewar-usb-gadget sddm
 # Generic services the official installer enables (install/ in omarchy); ufw stays off until USB/SSH rules exist.
 systemctl enable bluetooth power-profiles-daemon systemd-oomd avahi-daemon spacewar-audio-reprobe
@@ -339,12 +328,12 @@ ln -sfn ../run/systemd/resolve/stub-resolv.conf "$rootfs/etc/resolv.conf"
 cp "$rootfs/var/tmp/spacewar-package-manifest" "$work/packages.txt.partial"
 cp "$rootfs/boot/boot.img" "$work/boot.img.partial"
 rm -rf "$rootfs/var/tmp/spacewar-packages"
-rm -f "$rootfs/var/tmp/spacewar-authorized_keys" "$rootfs/var/tmp/spacewar-desktop.packages" "$rootfs/var/tmp/spacewar-package-manifest" "$rootfs/var/tmp/spacewar-omarchy.gpg"
+rm -f "$rootfs/var/tmp/spacewar-authorized_keys" "$rootfs/var/tmp/spacewar-desktop.packages" "$rootfs/var/tmp/spacewar-package-manifest" "$rootfs/var/tmp/spacewar-omarchy.gpg" "$rootfs/var/tmp/spacewar-denial.gpg"
 mv -f "$rootfs/var/cache/pacman/pkg/"*.pkg.tar.* "$work/cache/pkg/" 2>/dev/null || true
 used_mib=$(du --apparent-size -sm "$rootfs" | cut -f1)
-# 25% growth plus 2 GiB for ext4 metadata/free space; floor 8 GiB for the desktop.
+# 25% growth plus 2 GiB for ext4 metadata/free space; floor 10 GiB for the desktop + Droidloom base.
 size_mib=$((used_mib + used_mib / 4 + 2048))
-((size_mib >= 8192)) || size_mib=8192
+((size_mib >= 10240)) || size_mib=10240
 printf 'rootfs apparent size: %s MiB; ext4 image: %s MiB\n' "$used_mib" "$size_mib"
 image=$work/spacewar-rootfs.img
 rm -f "$image.partial"

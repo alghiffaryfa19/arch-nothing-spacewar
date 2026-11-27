@@ -123,13 +123,11 @@ grep -Eq "^UUID=${uuid}[[:space:]]+/[[:space:]]+ext4[[:space:]]+[^[:space:]]*x-s
 [[ " $(dfs 'cat /etc/kernel/cmdline' | tr '\n' ' ') " == *" root=UUID=$uuid "* ]] \
   && pass '/etc/kernel/cmdline has root=UUID' || fail "/etc/kernel/cmdline: $(dfs 'cat /etc/kernel/cmdline')"
 autologin=$(dfs 'cat /etc/sddm.conf.d/zz-spacewar-autologin.conf')
-grep -qx 'User=user' <<<"$autologin" && grep -qx 'Session=omarchy.desktop' <<<"$autologin" \
-  && pass 'SDDM autologin user/omarchy.desktop' || fail "SDDM autologin: $(tr '\n' ';' <<<"$autologin")"
+grep -qx 'User=user' <<<"$autologin" && grep -qx 'Session=denial.desktop' <<<"$autologin" \
+  && pass 'SDDM autologin user/denial.desktop' || fail "SDDM autologin: $(tr '\n' ';' <<<"$autologin")"
 
 user_uid=$(dfs 'cat /etc/passwd' | awk -F: '$1=="user" {print $3}')
 [[ $user_uid =~ ^[0-9]+$ ]] && pass "user user uid $user_uid" || { fail 'no user in /etc/passwd'; user_uid=x; }
-check "stay-awake indicator: $(describe /home/user/.local/state/omarchy/indicators/stay-awake)" \
-  exists /home/user/.local/state/omarchy/indicators/stay-awake
 keys=/home/user/.ssh/authorized_keys
 check "authorized_keys 0600 owned by user: $(describe "$keys")" mode_is "$keys" 0600 "$user_uid"
 [[ $(dfs "cat $keys") == ssh-ed25519\ * ]] && pass 'authorized_keys is ssh-ed25519' || fail 'authorized_keys is not ssh-ed25519'
@@ -167,64 +165,17 @@ done
 rmtfs=$(dfs 'cat /usr/lib/systemd/system/rmtfs.service')
 grep -Eq '^ExecStart=[^ ]*/rmtfs([[:space:]]+[^[:space:]]+)*[[:space:]]+-r([[:space:]]|$)' <<<"$rmtfs" \
   && pass 'rmtfs read-only (-r)' || fail 'rmtfs lacks read-only -r'
-user_config=/home/user/.config
-check 'fcitx5 user mask' link_to "$user_config/systemd/user/omarchy-fcitx5.service" /dev/null
-check 'screensaver-off toggle' exists /home/user/.local/state/omarchy/toggles/screensaver-off
-for ident in omamobile.bar omamobile.quicksettings omamobile.switcher omamobile.home omamobile.launcher spacewar.gestures spacewar.runtime io.github.yeutterg.onscreen-keyboard; do
-  dest=/usr/share/nothing-spacewar/mobile-shell/plugins/$ident
-  [[ $ident != io.github.yeutterg.onscreen-keyboard ]] || dest=/usr/share/nothing-spacewar/osk
-  check "$ident plugin link" link_to "$user_config/omarchy/plugins/$ident" "$dest"
-  [[ $ident == spacewar.runtime ]] || check "$ident manifest installed" exists "$dest/manifest.json"
-done
-for path in /usr/share/nothing-spacewar/osk/helper/osk-helper.py \
-  /usr/share/nothing-spacewar/osk/Layouts.js /usr/share/nothing-spacewar/mobile-shell/phone-device.lua \
+for path in /usr/bin/denial-session \
+  /usr/share/wayland-sessions/denial.desktop \
+  /etc/denial/session.conf \
   /etc/NetworkManager/conf.d/30-spacewar-wifi-mac.conf; do
   check "$path installed" exists "$path"
 done
-dfs 'cat /usr/share/nothing-spacewar/mobile-shell/phone-device.lua' > "$tmp/phone-device.lua"
-check 'phone-device.lua matches packaged device profile' cmp -s "$tmp/phone-device.lua" "$repo/pkgs/nothing-spacewar-mobile-shell/phone-device.lua"
-grep -Eq 'kb_layout[[:space:]]*=[[:space:]]*"us,ru"' "$tmp/phone-device.lua" \
-  && pass 'kb_layout us,ru' || fail 'kb_layout is not us,ru'
+dfs 'cat /etc/denial/session.conf' > "$tmp/denial-session.conf"
+grep -qx 'DENIAL_SHELL_PROFILE=mobile' "$tmp/denial-session.conf" \
+  && pass 'DENIAL_SHELL_PROFILE=mobile enabled' || fail 'DENIAL_SHELL_PROFILE=mobile missing in /etc/denial/session.conf'
 dfs 'cat /usr/lib/udev/rules.d/90-spacewar-torch.rules' > "$tmp/torch.rules"
-check 'torch udev add rule matches package' cmp -s "$tmp/torch.rules" "$repo/pkgs/nothing-spacewar-mobile-shell/90-spacewar-torch.rules"
-for entry in shell:omarchy/shell.json osk:omarchy/onscreen-keyboard.json lua:hypr/hyprland.lua phone:hypr/phone.lua; do
-  dfs "cat $user_config/${entry#*:}" > "$tmp/${entry%:*}"
-done
-if python3 - "$tmp" <<'MOBILE'
-import json
-from pathlib import Path
-import sys
-root = Path(sys.argv[1])
-shell = json.loads((root / 'shell').read_text())
-osk = json.loads((root / 'osk').read_text())
-ids = {'omamobile.bar', 'omamobile.quicksettings', 'omamobile.switcher',
-       'omamobile.home', 'omamobile.launcher', 'spacewar.gestures',
-       'io.github.yeutterg.onscreen-keyboard'}
-active = {p['id'] for p in shell['plugins']}
-assert shell['bar']['id'] == 'omamobile.bar' and shell['bar']['position'] == 'top'
-assert ids <= active
-assert not ids.intersection(shell.get('disabledPlugins', []))
-assert not {'omarchy.dock', 'spacewar.dock', 'spacewar.shade', 'spacewar.switcher', 'spacewar.lock'} & active
-assert 'omarchy.dock' in shell.get('disabledPlugins', [])
-assert 'omarchy.lock' not in shell.get('disabledPlugins', [])
-assert osk['autoShow'] == 'always' and osk['extraRow'] is True
-lua = (root / 'lua').read_text()
-assert lua.count('dofile("/usr/share/nothing-spacewar/mobile-shell/phone-device.lua")') == 1
-for text in [lua, (root / 'phone').read_text()]:
-    assert 'hyprgrass' not in text and 'phone-mobile.lua' not in text
-    assert '/nothing-spacewar/mobile/' not in text
-MOBILE
-then pass 'mobile-shell JSON and Lua profile enabled without optional lock'
-else fail 'mobile-shell JSON or Lua profile invalid'; fi
-# Inspect all autostart and user-unit files, including nested wants directories.
-mkdir "$tmp/autostart"
-dfs "rdump $user_config/hypr $tmp/autostart" >/dev/null
-dfs "rdump $user_config/autostart $tmp/autostart" >/dev/null
-dfs "rdump $user_config/systemd $tmp/autostart" >/dev/null
-dfs "rdump /etc/xdg/autostart $tmp/autostart" >/dev/null
-if grep -rIE '^[[:space:]]*[^#-].*squeekboard' "$tmp/autostart" >/dev/null; then
-  fail 'squeekboard autostart present'
-else pass 'no squeekboard autostart'; fi
+check 'torch udev add rule matches tools/rootfs' cmp -s "$tmp/torch.rules" "$repo/tools/rootfs/90-spacewar-torch.rules"
 
 read -r t _ _ _ l <<<"$(inode /etc/systemd/system/display-manager.service)"
 [[ $t == symlink && ${l##*/} == sddm.service ]] && pass "display-manager -> $l" || fail 'sddm not enabled as display-manager'
@@ -264,11 +215,11 @@ done
 
 echo "== 5. packages.txt"
 pkgs=$(<"$work/packages.txt") || pkgs=
-for want in 'omarchy-dev .*' 'linux-sc7280 .*' 'firmware-nothing-spacewar .*' 'nothing-spacewar-boot .*' 'nothing-spacewar-ucm .*' 'bootmac .*' 'qrtr .*' 'rmtfs .*' 'tqftpserv .*' 'hexagonrpcd .*' '81voltd .*' 'dummystreamhack .*' 'q6voiced .*' 'msm-modem .*' 'omarchy-osk-spacewar .*' 'nothing-spacewar-mobile-shell .*' 'modemmanager .*' 'libqmi .*' 'python-pywayland .*' 'blueman .*' 'nm-connection-editor .*'; do
+for want in 'denial .*' 'droidloom-runtime .*' 'droidloom-image .*' 'linux-sc7280 .*' 'firmware-nothing-spacewar .*' 'nothing-spacewar-boot .*' 'nothing-spacewar-ucm .*' 'bootmac .*' 'qrtr .*' 'rmtfs .*' 'tqftpserv .*' 'hexagonrpcd .*' '81voltd .*' 'dummystreamhack .*' 'q6voiced .*' 'msm-modem .*' 'modemmanager .*' 'libqmi .*' 'python-pywayland .*' 'blueman .*' 'nm-connection-editor .*'; do
   line=$(grep -x "$want" <<<"$pkgs" || true)
   [[ -n $line ]] && pass "installed: $line" || fail "packages.txt lacks ${want//\\/}"
 done
-for banned in linux-aarch64 limine squeekboard nothing-spacewar-mobile-ui hyprgrass; do
+for banned in linux-aarch64 limine squeekboard nothing-spacewar-mobile-ui nothing-spacewar-mobile-shell omarchy-osk-spacewar hyprgrass hyprland quickshell; do
   ! grep -q "^$banned " <<<"$pkgs" && pass "not installed: $banned" || fail "installed: $(grep "^$banned " <<<"$pkgs")"
 done
 

@@ -128,29 +128,13 @@ jobs:
               chown -R builder:builder /workspace/.work
 
               # 5. Build arch=any and cross-compiled kernel packages (Step 1 of README)
-              for pkg in firmware-nothing-spacewar nothing-spacewar-boot nothing-spacewar-ucm nothing-spacewar-mobile-shell; do
+              for pkg in firmware-nothing-spacewar nothing-spacewar-boot nothing-spacewar-ucm; do
                 if compgen -G "/workspace/pkgs/${pkg}/*.pkg.tar.*" > /dev/null; then
                   echo "Package ${pkg} already cached, skipping..."
                 else
                   su - builder -c "cd /workspace/pkgs/${pkg} && makepkg --noconfirm --nodeps --force && rm -rf src pkg"
                 fi
               done
-
-              # omarchy-osk-spacewar requires omarchy-osk-ba346b0.tar.gz source archive
-              if ! compgen -G "/workspace/pkgs/omarchy-osk-spacewar/*.pkg.tar.*" > /dev/null; then
-                su - builder -c "
-                  cd /workspace/pkgs/omarchy-osk-spacewar
-                  if [[ ! -f omarchy-osk-ba346b0.tar.gz ]]; then
-                    git clone https://github.com/yeutterg/omarchy-on-screen-keyboard.git omarchy-osk
-                    cd omarchy-osk && git checkout ba346b0 || true
-                    cd ..
-                    tar --exclude=.git -czf omarchy-osk-ba346b0.tar.gz omarchy-osk
-                    rm -rf omarchy-osk
-                  fi
-                  makepkg --noconfirm --nodeps --nocheck --skipchecksums --force
-                  rm -rf src pkg omarchy-osk-ba346b0.tar.gz
-                "
-              fi
 
               # Build kernel package (linux-sc7280) with aarch64 cross-compiler
               # Note: GitHub auto-generated commit tarballs (.tar.gz) can change gzip metadata/checksums over time;
@@ -260,11 +244,19 @@ jobs:
             echo "WARNING: A temporary SSH keypair was generated for this build and included in the artifact."
           fi
 
-      - name: Compress sparse rootfs image for artifact upload
+      - name: Compress and split sparse rootfs image (GitHub Releases have a 2 GiB per-file limit)
         run: |
           cd "${GITHUB_WORKSPACE}/out"
-          zstd -T0 -9 --rm spacewar-rootfs.sparse.img -o spacewar-rootfs.sparse.img.zst
-          sha256sum boot.img spacewar-rootfs.sparse.img.zst packages.txt root.uuid > SHA256SUMS.zst
+          zstd -T0 -19 --rm spacewar-rootfs.sparse.img -o spacewar-rootfs.sparse.img.zst
+          file_size=$(stat -c %s spacewar-rootfs.sparse.img.zst)
+          echo "Compressed spacewar-rootfs.sparse.img.zst size: ${file_size} bytes"
+          # Split into 1900 MiB parts if > 1900 MiB (GitHub Releases hard limit is 2 GiB = 2147483648 bytes)
+          if (( file_size >= 1992294400 )); then
+            echo "File exceeds 1.9 GiB; splitting into 1900M parts for GitHub Release compatibility..."
+            split -b 1900M -d -a 2 spacewar-rootfs.sparse.img.zst spacewar-rootfs.sparse.img.zst.part
+            rm -f spacewar-rootfs.sparse.img.zst
+          fi
+          sha256sum boot.img spacewar-rootfs.sparse.img.zst* packages.txt root.uuid > SHA256SUMS.zst
           cat SHA256SUMS.zst
 
       - name: Upload Boot & Rootfs Images Artifact
@@ -273,7 +265,7 @@ jobs:
           name: spacewar-${{ inputs.build_name || 'omarchy-spacewar' }}-images
           path: |
             out/boot.img
-            out/spacewar-rootfs.sparse.img.zst
+            out/spacewar-rootfs.sparse.img.zst*
             out/packages.txt
             out/root.uuid
             out/SHA256SUMS
@@ -293,12 +285,16 @@ jobs:
             Verified with `tools/verify-image.sh` (132 checks).
 
             ### Flashing
-            1. Decompress rootfs: `unzstd spacewar-rootfs.sparse.img.zst`
+            1. If the rootfs archive is split into `.part00`, `.part01`, etc. (due to GitHub's 2 GiB release asset limit), join and decompress it:
+               ```bash
+               cat spacewar-rootfs.sparse.img.zst.part* | unzstd -o spacewar-rootfs.sparse.img
+               ```
+               (Or if it is a single `.zst` file: `unzstd spacewar-rootfs.sparse.img.zst`)
             2. Verify checksums: `sha256sum -c SHA256SUMS`
             3. Follow [docs/flashing.ru.md](docs/flashing.ru.md) to flash `boot_a`, `boot_b`, and `userdata`.
           files: |
             out/boot.img
-            out/spacewar-rootfs.sparse.img.zst
+            out/spacewar-rootfs.sparse.img.zst*
             out/packages.txt
             out/root.uuid
             out/SHA256SUMS
